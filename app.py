@@ -1,8 +1,19 @@
 """
-RADPT RDKit backend — v3
+RADPT RDKit backend — v4
 ========================
 Flask API computing REAL, deterministic molecular descriptors from SMILES via RDKit.
 Nothing here is AI-estimated. Every value is reproducible from the molecular graph.
+
+CHANGES FROM v3
+---------------
+1. ADDED  /sar endpoint (sar.py) — maximum common substructure across an analogue
+          series, 2D depictions aligned to that common core, and the differing
+          fragments extracted as R-groups with attachment points. This is what
+          lets the frontend put "what changed structurally" next to "how far the
+          properties moved". Computes nothing predictive.
+          NOTE: FindMCS is NP-hard and runs under a wall-clock timeout. The
+          response reports mcs.completed so a timed-out, non-maximal result is
+          never passed off as the true common scaffold.
 
 CHANGES FROM v2
 ---------------
@@ -32,6 +43,7 @@ Endpoints
 GET  /            -> health check + component status
 POST /descriptors -> { "smiles": "CC(=O)Oc1ccccc1C(=O)O" }
 POST /batch       -> { "compounds": [ {"name": "...", "smiles": "..."}, ... ] }
+POST /sar         -> { "compounds": [ ... ], "reference_index": 0, "mcs_timeout": 10 }
 """
 
 import os
@@ -51,6 +63,16 @@ from rdkit.Chem import FilterCatalog
 # fingerprints and the query fingerprint are guaranteed to be built identically.
 import ad
 _MORGAN_GEN = ad.MORGAN_GEN
+
+# Series alignment (MCS + R-group extraction) for the SAR view.
+_SAR_ERR = None
+try:
+    import sar
+    _HAS_SAR = True
+except Exception as e:          # pragma: no cover
+    sar = None
+    _HAS_SAR = False
+    _SAR_ERR = str(e)
 
 # ----------------------------------------------------------------------------
 # Synthetic accessibility score (Ertl & Schuffenhauer 2009).
@@ -427,6 +449,12 @@ def _status():
             "error": None if _HAS_DIMORPHITE else _DIMORPHITE_ERR,
         },
         "applicability_domain": ad.status(),
+        "sar": {
+            "available": _HAS_SAR,
+            "error": _SAR_ERR,
+            "max_compounds": (sar.MAX_COMPOUNDS if _HAS_SAR else None),
+            "default_mcs_timeout_s": (sar.DEFAULT_TIMEOUT if _HAS_SAR else None),
+        },
     }
 
 
@@ -434,7 +462,7 @@ def _status():
 def health():
     return jsonify({
         "status": "ok",
-        "service": "RADPT RDKit backend v3",
+        "service": "RADPT RDKit backend v4",
         "components": _status(),
     })
 
@@ -485,6 +513,61 @@ def batch():
     return jsonify({"count": len(results), "results": results, "_status": _status()})
 
 
+@app.route("/sar", methods=["POST"])
+def sar_series():
+    """
+    Align an analogue series on its maximum common substructure.
+
+    POST {
+      "compounds":       [ {"name": "Betanin", "smiles": "..."}, ... ],   # required
+      "reference_index": 0,        # which member is the parent, for labelling only
+      "mcs_timeout":     10,       # seconds of wall clock for FindMCS
+      "width": 240, "height": 190, # SVG size
+      "draw": true,                # set false to skip SVGs and get just the analysis
+      "complete_rings_only":   true,
+      "ring_matches_ring_only": true
+    }
+
+    Returns the MCS (with an honest completed/timed-out flag and per-molecule
+    coverage), plus for each member an aligned SVG with the atoms outside the
+    core highlighted and those fragments listed as R-groups.
+    """
+    if not _HAS_SAR:
+        return jsonify({"error": "SAR module unavailable: %s" % _SAR_ERR}), 503
+
+    data = request.get_json(silent=True) or {}
+    compounds = data.get("compounds")
+    if not isinstance(compounds, list) or not compounds:
+        return jsonify({"error": "provide a non-empty 'compounds' list"}), 400
+
+    def _clamp(v, lo, hi, default):
+        try:
+            return max(lo, min(hi, int(v)))
+        except (TypeError, ValueError):
+            return default
+
+    try:
+        out = sar.analyse_series(
+            compounds,
+            reference_index=_clamp(data.get("reference_index"), 0, len(compounds) - 1, 0),
+            # capped: FindMCS holds the worker for its whole timeout, and on a
+            # single-worker free-tier dyno that blocks every other request.
+            mcs_timeout=_clamp(data.get("mcs_timeout"), 1, 30, sar.DEFAULT_TIMEOUT),
+            width=_clamp(data.get("width"), 120, 600, 240),
+            height=_clamp(data.get("height"), 100, 500, 190),
+            complete_rings_only=bool(data.get("complete_rings_only", True)),
+            ring_matches_ring_only=bool(data.get("ring_matches_ring_only", True)),
+            draw=bool(data.get("draw", True)),
+        )
+    except Exception as e:
+        return jsonify({"error": "SAR analysis failed: %s" % e}), 200
+
+    if out.get("error"):
+        return jsonify(out), 400
+    out["_status"] = {"rdkit": Chem.rdBase.rdkitVersion, "sar": _status()["sar"]}
+    return jsonify(out)
+
+
 if __name__ == "__main__":
-    print("RADPT backend v3 — component status:", _status(), flush=True)
+    print("RADPT backend v4 — component status:", _status(), flush=True)
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
