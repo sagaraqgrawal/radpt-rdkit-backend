@@ -47,6 +47,8 @@ LIMITATIONS — read before publishing
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from statistics import mean
 
@@ -85,6 +87,22 @@ FLOOR_EXTRAPOLATION = 0.20
 REFERENCE_FILE = os.environ.get(
     "RADPT_REFERENCE_SET",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference_drugs.smi"),
+)
+
+# Companion file written by build_reference_set.py. Holds the leave-one-out
+# nearest-neighbour distribution so this module does not have to recompute it,
+# which is O(n^2) and runs on every process start. At 77 compounds that cost is
+# invisible; at 3,000 it is ~9 million Tanimoto comparisons on a free-tier dyno
+# that is already slow to wake.
+#
+# It is trusted only after verification: the record count and a SHA-256 of the
+# SMILES column must both match the .smi file actually loaded. Edit the .smi by
+# hand and the hash stops matching, so the module recomputes rather than using
+# a distribution that describes a different set. Stale calibration would shift
+# every AD verdict with nothing on screen to say so.
+CALIBRATION_FILE = os.environ.get(
+    "RADPT_REFERENCE_CALIBRATION",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference_calibration.json"),
 )
 
 # ----------------------------------------------------------------------------
@@ -211,6 +229,42 @@ def _load_reference_records() -> tuple[list[tuple[str, str]], str]:
     )
 
 
+def _load_calibration(records: list) -> tuple[dict | None, str]:
+    """
+    Return (calibration, reason). calibration is None unless the sidecar exists,
+    parses, and verifiably describes exactly the records passed in.
+    """
+    if not os.path.exists(CALIBRATION_FILE):
+        return None, "no calibration file"
+    try:
+        with open(CALIBRATION_FILE, "r", encoding="utf-8") as fh:
+            cal = json.load(fh)
+    except Exception as e:
+        return None, "calibration file unreadable (%s)" % e
+
+    if cal.get("format") != "radpt-ad-calibration":
+        return None, "calibration file is not a RADPT AD calibration"
+    loo = cal.get("loo_nn_sorted")
+    if not isinstance(loo, list) or not loo:
+        return None, "calibration file has no LOO distribution"
+    if cal.get("n") != len(records):
+        return None, ("calibration is for %s compounds, reference file has %d"
+                      % (cal.get("n"), len(records)))
+    if len(loo) != len(records):
+        return None, "LOO distribution length does not match the reference set"
+    if cal.get("fingerprint") not in (None, FP_SPEC):
+        return None, ("calibration was built with %s, this module uses %s"
+                      % (cal.get("fingerprint"), FP_SPEC))
+
+    h = hashlib.sha256()
+    for _, smi in records:
+        h.update(smi.encode("utf-8")); h.update(b"\n")
+    if cal.get("smiles_sha256") != h.hexdigest():
+        return None, "reference file has changed since the calibration was built"
+
+    return cal, "verified"
+
+
 class _ReferenceSet:
     """Fingerprinted reference set with self-calibrated AD thresholds."""
 
@@ -220,6 +274,9 @@ class _ReferenceSet:
         self.names: list[str] = []
         self.fps = []
         self.rejected: list[str] = []
+        self.calibration_source = "computed at import"
+        self.calibration_note = None
+        self.built = None
 
         for name, smi in records:
             mol = Chem.MolFromSmiles(smi)
@@ -245,6 +302,34 @@ class _ReferenceSet:
             )
             return
 
+        cal, reason = _load_calibration(records)
+        if cal is not None and self.size == len(records):
+            # Every record parsed, and the sidecar verifiably describes this set.
+            self.loo_nn = sorted(float(v) for v in cal["loo_nn_sorted"])
+            self.calibrated_in_domain = self._percentile(25)
+            self.calibrated_borderline = self._percentile(5)
+            self.t_in_domain = max(self.calibrated_in_domain, FLOOR_IN_DOMAIN)
+            self.t_borderline = max(self.calibrated_borderline, FLOOR_EXTRAPOLATION)
+            self.floor_is_binding = (
+                self.calibrated_in_domain < FLOOR_IN_DOMAIN
+                or self.calibrated_borderline < FLOOR_EXTRAPOLATION
+            )
+            self.calibration_source = "precomputed"
+            self.built = cal.get("built")
+            self.filters = cal.get("filters")
+            self.source = cal.get("source")
+            return
+
+        # Recompute. Correct either way, just slower — and say why, so a silently
+        # ignored sidecar cannot look like a deliberate configuration.
+        if cal is None and reason != "no calibration file":
+            self.calibration_note = reason
+        elif self.size != len(records):
+            self.calibration_note = (
+                "%d of %d reference structures failed to parse, so the precomputed "
+                "distribution no longer describes the loaded set"
+                % (len(records) - self.size, len(records))
+            )
         self._calibrate()
 
     def _calibrate(self):
@@ -300,6 +385,11 @@ def status() -> dict:
         "error": _REF.error,
         "reference_set_size": _REF.size,
         "reference_provenance": _REF.provenance,
+        "reference_built": _REF.built,
+        "reference_source": getattr(_REF, "source", None),
+        "reference_filters": getattr(_REF, "filters", None),
+        "calibration_source": _REF.calibration_source,
+        "calibration_note": _REF.calibration_note,
         "rejected_entries": _REF.rejected,
         "fingerprint": FP_SPEC,
         "thresholds": {
@@ -317,12 +407,34 @@ def status() -> dict:
                 "reference set, absolute floor)"
             ),
         },
-        "warning": (
+        "warning": _warning(),
+    }
+
+
+def _warning():
+    """
+    What is actually wrong, if anything. The old text assumed a sparse set was
+    the only reason the floors could bind; with a few thousand compounds that
+    is no longer a safe assumption, and telling someone to run a script they
+    have already run is worse than saying nothing.
+    """
+    if not _REF.floor_is_binding:
+        return None
+    if _REF.size < 500:
+        return (
             "Reference set is too sparse for percentile calibration to be meaningful; "
             "absolute floors are governing the verdicts. Replace with a larger set "
             "(build_reference_set.py) for calibration to do real work."
-        ) if _REF.floor_is_binding else None,
-    }
+        )
+    return (
+        "The calibrated percentiles (%s / %s) sit below the absolute floors, so the "
+        "floors are still governing the verdicts even at %d compounds. Approved-drug "
+        "chemical space is genuinely diverse: most compounds have no close neighbour "
+        "even in a dense set, so this is a property of the chemistry rather than a "
+        "defect in the set. The floors remain the binding constraint and the verdicts "
+        "are therefore convention-based, not calibrated."
+        % (_REF.calibrated_in_domain, _REF.calibrated_borderline, _REF.size)
+    )
 
 
 def assess(mol, k: int = 5) -> dict:
